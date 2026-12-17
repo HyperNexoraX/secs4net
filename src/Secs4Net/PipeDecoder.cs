@@ -41,7 +41,10 @@ public sealed class PipeDecoder
         => _dataMessageChannel.Reader.ReadAllAsync(cancellation);
 
     public Task StartAsync(CancellationToken cancellation)
-        => DecodeLoopAsync(_controlMessageChannel.Writer, _dataMessageChannel.Writer, _reader, cancellation);
+        => StartAsync(_reader, cancellation);
+
+    internal Task StartAsync(PipeReader reader, CancellationToken cancellation)
+        => DecodeLoopAsync(_controlMessageChannel.Writer, _dataMessageChannel.Writer, reader, cancellation);
 
     private static async Task DecodeLoopAsync(
         ChannelWriter<MessageHeader> controlMessageWriter,

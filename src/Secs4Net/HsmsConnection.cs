@@ -56,6 +56,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         : ((IPEndPoint?)_socket?.RemoteEndPoint)?.Address?.ToString() ?? "NA";
 
     private Socket? _socket;
+    private readonly object _sessionLock = new();
     private const int DisposalNotStarted = 0;
     private const int DisposalComplete = 1;
     private int _disposeStage;
@@ -75,7 +76,6 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 #endif
     private readonly ISecsGemLogger _logger;
     private readonly PipeDecoder _pipeDecoder;
-    private readonly Pipe _pipe;
     private readonly SemaphoreSlim _sendLock = new(initialCount: 1);
 
     private CancellationToken _stoppingToken;
@@ -86,7 +86,6 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     {
         var pipe = new Pipe(new PipeOptions(useSynchronizationContext: true));
         _pipeDecoder = new PipeDecoder(pipe.Reader, pipe.Writer);
-        _pipe = pipe;
         _logger = logger;
         var options = secsGemOptions.Value;
         T5 = options.T5;
@@ -107,13 +106,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         _timer7 = new Timer(delegate
         {
             _logger.Error($"T7 Timeout: {T7 / 1000} sec.");
-            CommunicationStateChanging(ConnectionState.Retry);
+            EndSession(_socket);
         }, null, Timeout.Infinite, Timeout.Infinite);
 
         _timer8 = new Timer(delegate
         {
             _logger.Error($"T8 Timeout: {T8 / 1000} sec.");
-            CommunicationStateChanging(ConnectionState.Retry);
+            EndSession(_socket);
         }, null, Timeout.Infinite, Timeout.Infinite);
 
         _timerLinkTest = new Timer(delegate
@@ -154,8 +153,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                         await socket.ConnectAsync(IpAddress, Port).WithCancellation(cancellation).ConfigureAwait(false);
 #endif
 
-                        _socket = socket;
-                        CommunicationStateChanging(ConnectionState.Connected);
+                        BeginSession(socket);
                         connected = true;
                     }
                     catch (Exception ex) when (!IsDisposed)
@@ -194,13 +192,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                     try
                     {
 #if NET
-                        _socket = await server.AcceptAsync(cancellation).ConfigureAwait(false);
+                        var socket = await server.AcceptAsync(cancellation).ConfigureAwait(false);
 #else
-                        _socket = await server.AcceptAsync().WithCancellation(cancellation).ConfigureAwait(false);
+                        var socket = await server.AcceptAsync().WithCancellation(cancellation).ConfigureAwait(false);
 #endif
-                        _socket.Blocking = false;
-                        _socket.ReceiveBufferSize = _socketReceiveBufferSize;
-                        CommunicationStateChanging(ConnectionState.Connected);
+                        socket.Blocking = false;
+                        socket.ReceiveBufferSize = _socketReceiveBufferSize;
+                        BeginSession(socket);
                         connected = true;
                     }
                     catch (Exception ex) when (!IsDisposed)
@@ -248,11 +246,11 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         Task.Run(() => _startImpl(cancellation), cancellation);
     }
 
-    private async Task StartPipeDecoderConsumerAsync(CancellationToken cancellation)
+    private async Task StartPipeDecoderConsumerAsync(Socket session, PipeReader reader, CancellationToken cancellation)
     {
         try
         {
-            await _pipeDecoder.StartAsync(cancellation).ConfigureAwait(false);
+            await _pipeDecoder.StartAsync(reader, cancellation).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -261,26 +259,28 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
             _logger.Error("Unexpected exception on StartAsyncStreamDecoderAsync", ex);
-            Reconnect();
+            EndSession(session);
+        }
+        finally
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
         }
     }
 
 
-    private async Task StartPipeDecoderProducerAsync(CancellationToken cancellation)
+    private async Task StartPipeDecoderProducerAsync(Socket session, PipeWriter decoderInput, CancellationToken cancellation)
     {
-        var decoderInput = _pipeDecoder.Input;
         try
         {
             while (true)
             {
-                Debug.Assert(_socket != null);
 #if NET
                 var memory = decoderInput.GetMemory(_socketReceiveBufferSize);
-                var count = await _socket!.ReceiveAsync(memory, SocketFlags.None, cancellation).ConfigureAwait(false);
+                var count = await session.ReceiveAsync(memory, SocketFlags.None, cancellation).ConfigureAwait(false);
                 decoderInput.Advance(count);
                 await decoderInput.FlushAsync(cancellation).ConfigureAwait(false);
 #else
-                var count = await _socket!.ReceiveAsync(new ArraySegment<byte>(_socketReceiveBuffer), SocketFlags.None).WithCancellation(cancellation).ConfigureAwait(false);
+                var count = await session.ReceiveAsync(new ArraySegment<byte>(_socketReceiveBuffer), SocketFlags.None).WithCancellation(cancellation).ConfigureAwait(false);
                 if (count > 0)
                 {
                     await decoderInput.WriteAsync(_socketReceiveBuffer.AsMemory()[..count], cancellation).ConfigureAwait(false);
@@ -288,7 +288,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 #endif
                 if (count == 0)
                 {
-                    Reconnect();
+                    EndSession(session);
                     break;
                 }
             }
@@ -300,7 +300,11 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
             _logger.Error("Unhandled exception occurred on PipeDecoder producer", ex);
-            Reconnect();
+            EndSession(session);
+        }
+        finally
+        {
+            await decoderInput.CompleteAsync().ConfigureAwait(false);
         }
     }
 
@@ -311,14 +315,74 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             cancellationTokenSource.Cancel();
             cancellationTokenSource.Dispose();
             cancellationTokenSource = null;
-            _pipe.Reader.Complete();
-            _pipe.Writer.Complete();
-            _pipe.Reset();
         }
     }
 
     public void Reconnect()
-        => CommunicationStateChanging(ConnectionState.Retry);
+        => EndSession(_socket);
+
+    /// <summary>
+    /// Makes <paramref name="session"/> the current session, then starts decoding.
+    /// <see cref="ConnectionChanged"/> is raised in between, so Connected is always reported before Selected;
+    /// the session may already have been ended by the time the event returns, in that case nothing is started.
+    /// </summary>
+    private void BeginSession(Socket session)
+    {
+        lock (_sessionLock)
+        {
+            if (IsDisposed)
+            {
+                session.Dispose();
+                return;
+            }
+
+            _socket = session;
+            State = ConnectionState.Connected;
+        }
+
+        ConnectionChanged?.Invoke(this, ConnectionState.Connected);
+
+        lock (_sessionLock)
+        {
+            if (!ReferenceEquals(session, _socket))
+            {
+                return;
+            }
+
+#if !DISABLE_TIMER
+            _cancellationTokenSourceForPipeDecoder = new CancellationTokenSource();
+            var sessionToken = _cancellationTokenSourceForPipeDecoder.Token;
+            // The decoder of the previous session may still be finishing, so each session reads from its own pipe.
+            var pipe = new Pipe(new PipeOptions(useSynchronizationContext: true));
+            Task.Run(() => StartPipeDecoderConsumerAsync(session, pipe.Reader, sessionToken));
+            Task.Run(() => StartPipeDecoderProducerAsync(session, pipe.Writer, sessionToken));
+            _logger.Info($"Start T7 Timer: {T7 / 1000} sec.");
+            _timer7.Change(T7, Timeout.Infinite);
+#endif
+        }
+    }
+
+    /// <summary>
+    /// Closes <paramref name="session"/> and starts waiting for the next one.
+    /// The end of one session can be reported by several threads (Separate.req, EOF, T6/T7/T8, send failure, Reconnect);
+    /// only the first report of the current session is served, so the session is closed once and only one connect/accept loop is started.
+    /// </summary>
+    private void EndSession(Socket? session)
+    {
+        lock (_sessionLock)
+        {
+            if (IsDisposed || session is null || !ReferenceEquals(session, _socket))
+            {
+                return;
+            }
+
+            State = ConnectionState.Retry;
+            Disconnect();
+        }
+
+        ConnectionChanged?.Invoke(this, ConnectionState.Retry);
+        Start(_stoppingToken);
+    }
 
     private void CommunicationStateChanging(ConnectionState newState)
     {
@@ -332,24 +396,6 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 _timer7.Change(Timeout.Infinite, Timeout.Infinite);
                 _logger.Info("Stop T7 Timer");
 #endif
-                break;
-            case ConnectionState.Connected:
-#if !DISABLE_TIMER
-                _cancellationTokenSourceForPipeDecoder = new CancellationTokenSource();
-                Task.Run(() => StartPipeDecoderConsumerAsync(_cancellationTokenSourceForPipeDecoder.Token));
-                Task.Run(() => StartPipeDecoderProducerAsync(_cancellationTokenSourceForPipeDecoder.Token));
-                _logger.Info($"Start T7 Timer: {T7 / 1000} sec.");
-                _timer7.Change(T7, Timeout.Infinite);
-#endif
-                break;
-            case ConnectionState.Retry:
-                if (IsDisposed)
-                {
-                    return;
-                }
-
-                Disconnect();
-                Start(_stoppingToken);
                 break;
         }
     }
@@ -414,7 +460,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                     await SendControlMessage(MessageType.LinkTestResponse, header.Id, cancellation).ConfigureAwait(false);
                     break;
                 case MessageType.SeparateRequest:
-                    CommunicationStateChanging(ConnectionState.Retry);
+                    EndSession(_socket);
                     break;
             }
         }
@@ -427,6 +473,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     private static readonly ReadOnlyMemory<byte> ControlMessageLengthBytes = new byte[] { 0, 0, 0, 10 };
     private async Task SendControlMessage(MessageType msgType, int id, CancellationToken cancellation = default)
     {
+        var session = _socket;
         var token = ValueTaskCompletionSource<MessageType>.Create();
         if ((byte)msgType % 2 == 1 && msgType != MessageType.SeparateRequest)
         {
@@ -447,7 +494,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 if (await Task.WhenAny(token.Task, Task.Delay(T6, cancellation)).ConfigureAwait(false) != token.Task)
                 {
                     _logger.Error($"T6 Timeout[id=0x{id:X8}]: {T6 / 1000} sec.");
-                    CommunicationStateChanging(ConnectionState.Retry);
+                    EndSession(session);
                 }
 #endif
             }
@@ -456,13 +503,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         catch (TimeoutException)
         {
             _logger.Error($"T6 Timeout[id=0x{id:X8}]: {T6 / 1000} sec.");
-            CommunicationStateChanging(ConnectionState.Retry);
+            EndSession(session);
         }
 #endif
         catch (Exception ex)
         {
             _logger.Error($"Unknown exception occurred when send control messages", ex);
-            CommunicationStateChanging(ConnectionState.Retry);
+            EndSession(session);
         }
         finally
         {
@@ -508,7 +555,11 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             await SendControlMessage(MessageType.SeparateRequest, MessageIdGenerator.NewId()).ConfigureAwait(false);
         }
 
-        Disconnect();
+        lock (_sessionLock)
+        {
+            Disconnect();
+        }
+
         _cancellationSourceForControlMessageProcessing.Cancel();
         _cancellationSourceForControlMessageProcessing.Dispose();
         _timer7.Dispose();
