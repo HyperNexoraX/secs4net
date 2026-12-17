@@ -1,7 +1,7 @@
 <Project>
 	<PropertyGroup>
-		<Version>2.4.4</Version>
-		<RepositoryUrl>https://github.com/mkjeff/secs4net</RepositoryUrl>
+		<Version>2.4.4-nexorax.1</Version>
+		<RepositoryUrl>https://github.com/HyperNexoraX/secs4net</RepositoryUrl>
 		<Authors>mkjeff</Authors>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<Nullable>enable</Nullable>
@@ -16,6 +16,8 @@
 		<EnableWindowsTargeting>true</EnableWindowsTargeting>
 		<Copyright>Copyright © secs4net 2024</Copyright>
 		<PackageProjectUrl>https://mkjeff.github.io/secs4net/</PackageProjectUrl>
+		<!-- NexoraX fork: the original sources do not document every public member. -->
+		<NoWarn>$(NoWarn);CS1591</NoWarn>
 	</PropertyGroup>
 
 	<ItemGroup>

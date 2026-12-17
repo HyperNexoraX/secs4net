@@ -1,5 +1,12 @@
 # secs4net
 
+> **This is a fork of [mkjeff/secs4net](https://github.com/mkjeff/secs4net), kept for NexoraX.**
+> Branch `nexorax/integration` is release 2.4.4 (`42976b5`) plus one fix in `HsmsConnection` and `PipeDecoder`:
+> when several threads report the end of the same HSMS session, the session is closed once, only one connect/accept loop is started,
+> and each session reads from its own pipe.
+> It is not published to NuGet. Once an upstream release contains an equivalent fix, NexoraX goes back to the official `Secs4Net` package and this fork is retired.
+> License: MIT, unchanged, see [LICENSE](LICENSE).
+
 [![.NET](https://github.com/mkjeff/secs4net/actions/workflows/dotnet.yml/badge.svg)](https://github.com/mkjeff/secs4net/actions/workflows/dotnet.yml) [![Nuget](https://img.shields.io/nuget/dt/secs4net)](https://www.nuget.org/stats/packages/Secs4Net?groupby=Version) [![NuGet](https://img.shields.io/nuget/v/secs4net.svg)](https://www.nuget.org/packages/Secs4Net) [![codecov](https://codecov.io/gh/mkjeff/secs4net/graph/badge.svg?token=AgiQxizSvE)](https://codecov.io/gh/mkjeff/secs4net)
 
 **Project Description**  
