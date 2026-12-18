@@ -20,15 +20,17 @@ public sealed class PipeConnection : ISecsConnection
     public void Start(CancellationToken cancellation)
         => Task.Run(() => _decoder.StartAsync(cancellation));
 
-    Task ISecsConnection.SendAsync(ReadOnlyMemory<byte> source, CancellationToken cancellation)
+    // One pipe for the whole test: there is a single session, and its messages carry no session.
+    Task<bool> ISecsConnection.SendAsync(ReadOnlyMemory<byte> source, object? session, CancellationToken cancellation)
         => SendAsync(source, cancellation);
 
-    private async Task SendAsync(ReadOnlyMemory<byte> source, CancellationToken cancellation)
+    private async Task<bool> SendAsync(ReadOnlyMemory<byte> source, CancellationToken cancellation)
     {
         await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             _ = await _decoder.Input.WriteAsync(source, cancellation).ConfigureAwait(false);
+            return true;
         }
         finally
         {
@@ -36,8 +38,10 @@ public sealed class PipeConnection : ISecsConnection
         }
     }
 
-    IAsyncEnumerable<(MessageHeader header, Item? rootItem)> ISecsConnection.GetDataMessages(CancellationToken cancellation)
-        => _decoder.GetDataMessages(cancellation);
+    bool ISecsConnection.IsCurrentSession(object? session) => true;
+
+    IAsyncEnumerable<(MessageHeader header, Item? rootItem, object? session)> ISecsConnection.GetDataMessages(CancellationToken cancellation)
+        => _decoder.GetSessionDataMessages(cancellation);
 
     bool ISecsConnection.LinkTestEnabled { get; set; }
     public ConnectionState State { get; } = ConnectionState.Selected;

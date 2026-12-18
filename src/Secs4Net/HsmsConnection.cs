@@ -6,7 +6,6 @@ using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 
 namespace Secs4Net;
@@ -69,7 +68,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
     private readonly Func<CancellationToken, Task> _startImpl;
     private readonly Action _stopImpl;
-    private readonly Timer _timer7;
+    // T7 of the current session, guarded by _sessionLock. Each session has its own timer, so a T7 that fires late ends only its own session.
+    private Timer? _timer7;
     private readonly Timer _timer8;
     private readonly Timer _timerLinkTest;
     private readonly ConcurrentDictionary<int, ValueTaskCompletionSource<MessageType>> _replyExpectedMsgs = new();
@@ -106,16 +106,10 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
         Task.Run(() => HandleControlMessagesAsync(_cancellationSourceForControlMessageProcessing.Token), _cancellationSourceForControlMessageProcessing.Token);
 
-        _timer7 = new Timer(delegate
-        {
-            _logger.Error($"T7 Timeout: {T7 / 1000} sec.");
-            EndSession(_socket);
-        }, null, Timeout.Infinite, Timeout.Infinite);
-
         _timer8 = new Timer(delegate
         {
             _logger.Error($"T8 Timeout: {T8 / 1000} sec.");
-            EndSession(_socket);
+            EndSession(_socket, "T8 timeout");
         }, null, Timeout.Infinite, Timeout.Infinite);
 
         _timerLinkTest = new Timer(delegate
@@ -126,7 +120,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 _ = SendLinkTestAsync();
             }
 
-            async FireAndForget SendLinkTestAsync() => await SendControlMessage(MessageType.LinkTestRequest, MessageIdGenerator.NewId()).ConfigureAwait(false);
+            async FireAndForget SendLinkTestAsync() => await SendControlMessage(MessageType.LinkTestRequest, MessageIdGenerator.NewId(), _socket).ConfigureAwait(false);
 #endif
         }, null, Timeout.Infinite, Timeout.Infinite);
 
@@ -167,7 +161,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                     }
                 } while (!connected);
 
-                await SendControlMessage(MessageType.SelectRequest, MessageIdGenerator.NewId(), cancellation).ConfigureAwait(false);
+                await SendControlMessage(MessageType.SelectRequest, MessageIdGenerator.NewId(), _socket, cancellation).ConfigureAwait(false);
             };
 
             _stopImpl = delegate { };
@@ -229,7 +223,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         var socket = _socket;
         _socket = null;
 
-        _timer7.Change(Timeout.Infinite, Timeout.Infinite);
+        StopT7Timer();
         _timer8.Change(Timeout.Infinite, Timeout.Infinite);
         StopPipeDecoder(ref _cancellationTokenSourceForPipeDecoder);
         _stopImpl.Invoke();
@@ -267,7 +261,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     {
         try
         {
-            await _pipeDecoder.StartAsync(reader, cancellation).ConfigureAwait(false);
+            await _pipeDecoder.StartAsync(reader, session, cancellation).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -276,7 +270,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
             _logger.Error("Unexpected exception on StartAsyncStreamDecoderAsync", ex);
-            EndSession(session);
+            EndSession(session, "decoding failed");
         }
         finally
         {
@@ -305,7 +299,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 #endif
                 if (count == 0)
                 {
-                    EndSession(session);
+                    EndSession(session, "the remote side closed the connection");
                     break;
                 }
             }
@@ -317,7 +311,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
             _logger.Error("Unhandled exception occurred on PipeDecoder producer", ex);
-            EndSession(session);
+            EndSession(session, "receiving failed");
         }
         finally
         {
@@ -336,7 +330,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     }
 
     public void Reconnect()
-        => EndSession(_socket);
+        => EndSession(_socket, "Reconnect");
 
     /// <summary>
     /// Makes <paramref name="session"/> the current session and starts decoding it.
@@ -363,29 +357,56 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             Task.Run(() => StartPipeDecoderConsumerAsync(session, pipe.Reader, sessionToken));
             Task.Run(() => StartPipeDecoderProducerAsync(session, pipe.Writer, sessionToken));
             _logger.Info($"Start T7 Timer: {T7 / 1000} sec.");
-            _timer7.Change(T7, Timeout.Infinite);
+            _timer7 = new Timer(_ => OnT7Timeout(session), null, T7, Timeout.Infinite);
 #endif
         }
 
         ReportStateChanges();
     }
 
+    private void OnT7Timeout(Socket session)
+    {
+        _logger.Error($"T7 Timeout: {T7 / 1000} sec.");
+        EndSession(session, "T7 timeout");
+    }
+
+    /// <summary>Stops T7 of the current session. The caller holds <see cref="_sessionLock"/>.</summary>
+    private void StopT7Timer()
+    {
+        // A callback that is already running still ends only the session it was started for.
+        _timer7?.Dispose();
+        _timer7 = null;
+    }
+
     /// <summary>
     /// Closes <paramref name="session"/> and starts waiting for the next one.
-    /// The end of one session can be reported by several threads (Separate.req, EOF, T6/T7/T8, send failure, Reconnect);
+    /// The end of one session can be reported by several threads (Separate.req, EOF, T6/T7/T8, send failure, Reconnect),
+    /// and a message or timer of the session can be handled after the next session began;
     /// only the first report of the current session is served, so the session is closed once and only one connect/accept loop is started.
     /// </summary>
-    private void EndSession(Socket? session)
+    /// <param name="reason">What reported the end, for the log.</param>
+    private void EndSession(Socket? session, string reason)
     {
+        bool alreadyEnded;
         lock (_sessionLock)
         {
-            if (IsDisposed || session is null || !ReferenceEquals(session, _socket))
+            if (IsDisposed || session is null)
             {
                 return;
             }
 
-            ChangeState(ConnectionState.Retry);
-            Disconnect();
+            alreadyEnded = !ReferenceEquals(session, _socket);
+            if (!alreadyEnded)
+            {
+                ChangeState(ConnectionState.Retry);
+                Disconnect();
+            }
+        }
+
+        if (alreadyEnded)
+        {
+            _logger.Debug($"Ignored the end of a session that has already ended: {reason}.");
+            return;
         }
 
         ReportStateChanges();
@@ -407,7 +428,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
             ChangeState(ConnectionState.Selected);
 #if !DISABLE_TIMER
-            _timer7.Change(Timeout.Infinite, Timeout.Infinite);
+            StopT7Timer();
             _logger.Info("Stop T7 Timer");
 #endif
         }
@@ -483,19 +504,20 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     {
         try
         {
-            await foreach (var item in _pipeDecoder.GetControlMessages(cancellation).WithCancellation(cancellation).ConfigureAwait(false))
+            await foreach (var (header, session) in _pipeDecoder.GetControlMessages(cancellation).WithCancellation(cancellation).ConfigureAwait(false))
             {
-                await ProcessControlMessageAsync(item, cancellation).ConfigureAwait(continueOnCapturedContext: false);
+                await ProcessControlMessageAsync(header, (Socket?)session, cancellation).ConfigureAwait(continueOnCapturedContext: false);
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
     }
 
-    private async Task ProcessControlMessageAsync(MessageHeader header, CancellationToken cancellation)
+    /// <summary>
+    /// Handles a control message for <paramref name="session"/>, the session it was received on.
+    /// It may be handled after that session ended; then it is answered nowhere and changes nothing.
+    /// </summary>
+    private async Task ProcessControlMessageAsync(MessageHeader header, Socket? session, CancellationToken cancellation)
     {
-        // Taken when handling starts, not when the message arrived: a message of an earlier session
-        // that is handled only now still counts as the current session's.
-        var session = _socket;
         try
         {
             if ((byte)header.MessageType % 2 == 0)
@@ -515,7 +537,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             switch (header.MessageType)
             {
                 case MessageType.SelectRequest:
-                    await SendControlMessage(MessageType.SelectResponse, header.Id, cancellation).ConfigureAwait(false);
+                    await SendControlMessage(MessageType.SelectResponse, header.Id, session, cancellation).ConfigureAwait(false);
                     SelectSession(session);
                     break;
                 case MessageType.SelectResponse:
@@ -539,10 +561,10 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                     }
                     break;
                 case MessageType.LinkTestRequest:
-                    await SendControlMessage(MessageType.LinkTestResponse, header.Id, cancellation).ConfigureAwait(false);
+                    await SendControlMessage(MessageType.LinkTestResponse, header.Id, session, cancellation).ConfigureAwait(false);
                     break;
                 case MessageType.SeparateRequest:
-                    EndSession(session);
+                    EndSession(session, "Separate.req");
                     break;
             }
         }
@@ -553,9 +575,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     }
 
     private static readonly ReadOnlyMemory<byte> ControlMessageLengthBytes = new byte[] { 0, 0, 0, 10 };
-    private async Task SendControlMessage(MessageType msgType, int id, CancellationToken cancellation = default)
+    /// <summary>Sends a control message on <paramref name="session"/>; a request is sent on the current session, a response on the session of the request.</summary>
+    private async Task SendControlMessage(MessageType msgType, int id, Socket? session, CancellationToken cancellation = default)
     {
-        var session = _socket;
         var token = ValueTaskCompletionSource<MessageType>.Create();
         if ((byte)msgType % 2 == 1 && msgType != MessageType.SeparateRequest)
         {
@@ -565,7 +587,11 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         try
         {
             var buffer = EncodeControlMessage(msgType, id);
-            await Unsafe.As<ISecsConnection>(this).SendAsync(buffer, cancellation).ConfigureAwait(false);
+            if (!await SendAsync(buffer, session, cancellation).ConfigureAwait(false))
+            {
+                _logger.Warning("Control message not sent, its session has ended: " + msgType);
+                return;
+            }
 
             _logger.Info("Sent Control Message: " + msgType);
             if (_replyExpectedMsgs.ContainsKey(id))
@@ -576,7 +602,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 if (await Task.WhenAny(token.Task, Task.Delay(T6, cancellation)).ConfigureAwait(false) != token.Task)
                 {
                     _logger.Error($"T6 Timeout[id=0x{id:X8}]: {T6 / 1000} sec.");
-                    EndSession(session);
+                    EndSession(session, "T6 timeout");
                 }
 #endif
             }
@@ -585,13 +611,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         catch (TimeoutException)
         {
             _logger.Error($"T6 Timeout[id=0x{id:X8}]: {T6 / 1000} sec.");
-            EndSession(session);
+            EndSession(session, "T6 timeout");
         }
 #endif
         catch (Exception ex)
         {
             _logger.Error($"Unknown exception occurred when send control messages", ex);
-            EndSession(session);
+            EndSession(session, "sending a control message failed");
         }
         finally
         {
@@ -634,7 +660,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         ConnectionChanged = null;
         if (State == ConnectionState.Selected)
         {
-            await SendControlMessage(MessageType.SeparateRequest, MessageIdGenerator.NewId()).ConfigureAwait(false);
+            await SendControlMessage(MessageType.SeparateRequest, MessageIdGenerator.NewId(), _socket).ConfigureAwait(false);
         }
 
         lock (_sessionLock)
@@ -644,58 +670,78 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
         _cancellationSourceForControlMessageProcessing.Cancel();
         _cancellationSourceForControlMessageProcessing.Dispose();
-        _timer7.Dispose();
         _timer8.Dispose();
         _timerLinkTest.Dispose();
     }
 
-    Task ISecsConnection.SendAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
-        => SendAsync(buffer, cancellation);
+    Task<bool> ISecsConnection.SendAsync(ReadOnlyMemory<byte> buffer, object? session, CancellationToken cancellation)
+        => SendAsync(buffer, (Socket?)session, cancellation);
 
-#if NET
-    private async Task SendAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    bool ISecsConnection.IsCurrentSession(object? session)
+        => session is null || ReferenceEquals(session, _socket);
+
+    /// <summary>
+    /// Sends <paramref name="buffer"/> on <paramref name="session"/>, or on the current session when it is <see langword="null"/>.
+    /// A response goes only to the session of the message it answers: when that session has ended, nothing is sent and the result is <see langword="false"/>.
+    /// When sending fails, the session it was sent on ends, whichever session is current by then.
+    /// </summary>
+    private async Task<bool> SendAsync(ReadOnlyMemory<byte> buffer, Socket? session, CancellationToken cancellation)
     {
-        await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
+        Socket? target = null;
         try
         {
-            do
+            await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
+            try
             {
-                Debug.Assert(_socket != null);
-                var length = await _socket.SendAsync(buffer, SocketFlags.None, cancellation).ConfigureAwait(false);
-                Debug.WriteLine($"Socket sent {length} bytes.");
-                buffer = buffer[length..];
-            } while (!buffer.IsEmpty);
+                target = session ?? _socket;
+                if (!ReferenceEquals(target, _socket))
+                {
+                    return false;
+                }
+
+                Debug.Assert(target != null);
+                await SendAllAsync(target!, buffer, cancellation).ConfigureAwait(false);
+                return true;
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
         }
-        finally
+        catch (SocketException)
         {
-            _sendLock.Release();
+            EndSession(target, "sending failed");
+            throw;
         }
     }
+
+#if NET
+    private static async Task SendAllAsync(Socket socket, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    {
+        do
+        {
+            var length = await socket.SendAsync(buffer, SocketFlags.None, cancellation).ConfigureAwait(false);
+            Debug.WriteLine($"Socket sent {length} bytes.");
+            buffer = buffer[length..];
+        } while (!buffer.IsEmpty);
+    }
 #else
-    private async Task SendAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    private static async Task SendAllAsync(Socket socket, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
     {
         if (!System.Runtime.InteropServices.MemoryMarshal.TryGetArray(buffer, out var arr))
         {
             throw new InvalidOperationException();
         }
-        await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
-        try
+
+        do
         {
-            do
-            {
-                Debug.Assert(_socket != null);
-                var length = await _socket.SendAsync(arr, SocketFlags.None).WithCancellation(cancellation).ConfigureAwait(false);
-                arr = new ArraySegment<byte>(arr.Array, arr.Offset + length, arr.Count - length);
-                Debug.WriteLine($"Socket sent {length} bytes.");
-            } while (arr.Count > 0);
-        }
-        finally
-        {
-            _sendLock.Release();
-        }
+            var length = await socket.SendAsync(arr, SocketFlags.None).WithCancellation(cancellation).ConfigureAwait(false);
+            arr = new ArraySegment<byte>(arr.Array, arr.Offset + length, arr.Count - length);
+            Debug.WriteLine($"Socket sent {length} bytes.");
+        } while (arr.Count > 0);
     }
 #endif
 
-    IAsyncEnumerable<(MessageHeader header, Item? rootItem)> ISecsConnection.GetDataMessages(CancellationToken cancellation)
-        => _pipeDecoder.GetDataMessages(cancellation);
+    IAsyncEnumerable<(MessageHeader header, Item? rootItem, object? session)> ISecsConnection.GetDataMessages(CancellationToken cancellation)
+        => _pipeDecoder.GetSessionDataMessages(cancellation);
 }

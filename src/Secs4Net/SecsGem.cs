@@ -3,7 +3,6 @@ using Microsoft.Extensions.Options;
 using PooledAwait;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
-using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
@@ -63,20 +62,15 @@ public sealed class SecsGem : ISecsGem, IDisposable
         Task.Run(async () =>
         {
             var cancellationToken = _cancellationSourceForDataMessageProcessing.Token;
-            await foreach (var (header, rootItem) in _hsmsConnector.GetDataMessages(cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
+            await foreach (var (header, rootItem, session) in _hsmsConnector.GetDataMessages(cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                await ProcessDataMessageAsync(header, rootItem, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                await ProcessDataMessageAsync(header, rootItem, session, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
             }
         });
     }
 
     internal async Task<SecsMessage> SendDataMessageAsync(SecsMessage message, int id, CancellationToken cancellation)
     {
-        if (_hsmsConnector.State != ConnectionState.Selected)
-        {
-            throw new SecsException("Device is not selected");
-        }
-
         var token = ValueTaskCompletionSource<SecsMessage>.Create();
         if (message.ReplyExpected)
         {
@@ -85,18 +79,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
         try
         {
-            using (var buffer = new ArrayPoolBufferWriter<byte>(initialCapacity: _recentlyMaxEncodedByteLength))
-            {
-                EncodeMessage(message, id, DeviceId, buffer);
-                await _hsmsConnector.SendAsync(buffer.WrittenMemory, cancellation).ConfigureAwait(false);
-
-                if (buffer.WrittenCount > _recentlyMaxEncodedByteLength)
-                {
-                    _recentlyMaxEncodedByteLength = buffer.WrittenCount;
-                }
-            }
-
-            _logger.MessageOut(message, id);
+            // A primary message of the equipment goes to the current session, so it is always sent.
+            await SendMessageAsync(message, id, session: null, cancellation).ConfigureAwait(false);
 
             if (!message.ReplyExpected)
             {
@@ -113,11 +97,6 @@ public sealed class SecsGem : ISecsGem, IDisposable
             return token.Task.Result;
 #endif
         }
-        catch (SocketException)
-        {
-            _hsmsConnector.Reconnect();
-            throw;
-        }
 #if NET
         catch (TimeoutException)
         {
@@ -131,13 +110,77 @@ public sealed class SecsGem : ISecsGem, IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends a message that answers one received on <paramref name="session"/>, on that session only.
+    /// </summary>
+    /// <returns><see langword="false"/>, and nothing is sent, when that session has ended.</returns>
+    internal Task<bool> SendReplyAsync(SecsMessage message, int id, object? session, CancellationToken cancellation)
+        => SendMessageAsync(message, id, session, cancellation);
+
+    /// <summary>
+    /// Sends <paramref name="message"/> on <paramref name="session"/>, or on the current session when it is <see langword="null"/>.
+    /// A send failure ends the session it was sent on; see <see cref="ISecsConnection.SendAsync"/>.
+    /// </summary>
+    /// <returns><see langword="false"/>, and nothing is sent, when <paramref name="session"/> has ended.</returns>
+    private async Task<bool> SendMessageAsync(SecsMessage message, int id, object? session, CancellationToken cancellation)
+    {
+        // Checked first: once the session has ended, its answer goes nowhere, whatever state the next session is in.
+        if (!_hsmsConnector.IsCurrentSession(session))
+        {
+            return NotSent();
+        }
+
+        if (_hsmsConnector.State != ConnectionState.Selected)
+        {
+            throw new SecsException("Device is not selected");
+        }
+
+        using (var buffer = new ArrayPoolBufferWriter<byte>(initialCapacity: _recentlyMaxEncodedByteLength))
+        {
+            EncodeMessage(message, id, DeviceId, buffer);
+            if (!await _hsmsConnector.SendAsync(buffer.WrittenMemory, session, cancellation).ConfigureAwait(false))
+            {
+                return NotSent();
+            }
+
+            if (buffer.WrittenCount > _recentlyMaxEncodedByteLength)
+            {
+                _recentlyMaxEncodedByteLength = buffer.WrittenCount;
+            }
+        }
+
+        _logger.MessageOut(message, id);
+        return true;
+
+        bool NotSent()
+        {
+            _logger.Warning($"Data message not sent, its session has ended: S{message.S}F{message.F} [id=0x{id:X8}]");
+            return false;
+        }
+    }
+
     public Task<SecsMessage> SendAsync(SecsMessage message, CancellationToken cancellation = default)
         => SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation);
 
-    public IAsyncEnumerable<PrimaryMessageWrapper> GetPrimaryMessageAsync(CancellationToken cancellation = default)
-        => _primaryMessageChannel.Reader.ReadAllAsync(cancellation);
+    /// <summary>
+    /// The primary messages for the application. A message whose session has ended by the time it is taken is dropped:
+    /// the host that sent it has left, so its command must not be carried out.
+    /// </summary>
+    public async IAsyncEnumerable<PrimaryMessageWrapper> GetPrimaryMessageAsync([EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        await foreach (var primary in _primaryMessageChannel.Reader.ReadAllAsync(cancellation).ConfigureAwait(false))
+        {
+            if (!_hsmsConnector.IsCurrentSession(primary.Session))
+            {
+                _logger.Warning($"Primary message dropped, its session has ended: S{primary.PrimaryMessage.S}F{primary.PrimaryMessage.F} [id=0x{primary.Id:X8}]");
+                continue;
+            }
 
-    private async Task ProcessDataMessageAsync(MessageHeader header, Item? rootItem, CancellationToken cancellation)
+            yield return primary;
+        }
+    }
+
+    private async Task ProcessDataMessageAsync(MessageHeader header, Item? rootItem, object? session, CancellationToken cancellation)
     {
         var msg = new SecsMessage(header.S, header.F, header.ReplyExpected)
         {
@@ -157,7 +200,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
                     Name = "Unrecognized Device Id",
                     SecsItem = Item.B(headerBytes),
                 };
-                await SendDataMessageAsync(s9f1, MessageIdGenerator.NewId(), cancellation).ConfigureAwait(false);
+                // The S9F1 answers the message, so it goes only to the session the message came from.
+                await SendReplyAsync(s9f1, MessageIdGenerator.NewId(), session, cancellation).ConfigureAwait(false);
                 return;
             }
 
@@ -168,7 +212,7 @@ public sealed class SecsGem : ISecsGem, IDisposable
                 {
                     //Primary message
                     _logger.MessageIn(msg, header.Id);
-                    await _primaryMessageChannel.Writer.WriteAsync(new PrimaryMessageWrapper(this, msg, id), cancellation).ConfigureAwait(false);
+                    await _primaryMessageChannel.Writer.WriteAsync(new PrimaryMessageWrapper(this, msg, id, session), cancellation).ConfigureAwait(false);
                     return;
                 }
                 // Error message

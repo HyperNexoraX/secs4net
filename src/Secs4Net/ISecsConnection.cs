@@ -40,6 +40,16 @@ public interface ISecsConnection
     void Start(CancellationToken cancellation);
     void Reconnect();
 
-    internal Task SendAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken);
-    internal IAsyncEnumerable<(MessageHeader header, Item? rootItem)> GetDataMessages(CancellationToken cancellation);
+    /// <summary>
+    /// Sends <paramref name="buffer"/> on <paramref name="session"/>, the session of the message it answers,
+    /// or on the current session when <paramref name="session"/> is <see langword="null"/>.
+    /// </summary>
+    /// <returns><see langword="false"/>, and nothing is sent, when <paramref name="session"/> is no longer the current session.</returns>
+    internal Task<bool> SendAsync(ReadOnlyMemory<byte> buffer, object? session, CancellationToken cancellationToken);
+
+    /// <summary>Whether <paramref name="session"/>, taken from a received message, is still the current session; <see langword="null"/> counts as current.</summary>
+    internal bool IsCurrentSession(object? session);
+
+    /// <summary>The data messages, each with the session it was received on.</summary>
+    internal IAsyncEnumerable<(MessageHeader header, Item? rootItem, object? session)> GetDataMessages(CancellationToken cancellation);
 }
