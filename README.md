@@ -1,9 +1,14 @@
 # secs4net
 
 > **This is a fork of [mkjeff/secs4net](https://github.com/mkjeff/secs4net), kept for NexoraX.**
-> Branch `nexorax/integration` is release 2.4.4 (`42976b5`) plus one fix in `HsmsConnection` and `PipeDecoder`:
-> when several threads report the end of the same HSMS session, the session is closed once, only one connect/accept loop is started,
-> and each session reads from its own pipe.
+> Branch `nexorax/integration` is release 2.4.4 (`42976b5`) plus two fixes in `HsmsConnection` and `PipeDecoder`:
+> 1. When several threads report the end of the same HSMS session, the session is closed once, only one connect/accept loop is started,
+>    and each session reads from its own pipe.
+> 2. Ending a session always finishes and the equipment waits for the next host, even when the host resets the connection during
+>    `Socket.Shutdown` or a `ConnectionChanged` subscriber throws. State changes are reported one at a time, in the order they happened,
+>    outside the session lock. A Select.req or Separate.req whose handling started in a session that has ended no longer selects or ends
+>    the next session; control messages still queued from an earlier session are handled as the current session's, which is not fixed yet.
+>
 > It is not published to NuGet. Once an upstream release contains an equivalent fix, NexoraX goes back to the official `Secs4Net` package and this fork is retired.
 > License: MIT, unchanged, see [LICENSE](LICENSE).
 
