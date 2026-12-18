@@ -57,6 +57,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
     private Socket? _socket;
     private readonly object _sessionLock = new();
+    // State changes not reported yet, in the order they happened. Guarded by _sessionLock.
+    private readonly Queue<ConnectionState> _unreportedStates = new();
+    private bool _reportingStates;
     private const int DisposalNotStarted = 0;
     private const int DisposalComplete = 1;
     private int _disposeStage;
@@ -139,7 +142,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                         return;
                     }
 
-                    CommunicationStateChanging(ConnectionState.Connecting);
+                    EnterConnecting();
                     try
                     {
                         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
@@ -188,7 +191,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                         return;
                     }
 
-                    CommunicationStateChanging(ConnectionState.Connecting);
+                    EnterConnecting();
                     try
                     {
 #if NET
@@ -219,25 +222,39 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         }
     }
 
+    /// <summary>Closes the current session. The caller holds <see cref="_sessionLock"/>.</summary>
     private void Disconnect()
     {
+        // Taken out first: from here on there is no current session, whatever the steps below run into.
+        var socket = _socket;
+        _socket = null;
+
         _timer7.Change(Timeout.Infinite, Timeout.Infinite);
         _timer8.Change(Timeout.Infinite, Timeout.Infinite);
         StopPipeDecoder(ref _cancellationTokenSourceForPipeDecoder);
         _stopImpl.Invoke();
 
-        if (_socket is null)
+        if (socket is null)
         {
             return;
         }
 
-        if (_socket.Connected)
+        try
         {
-            _socket.Shutdown(SocketShutdown.Both);
+            if (socket.Connected)
+            {
+                socket.Shutdown(SocketShutdown.Both);
+            }
         }
-
-        _socket.Dispose();
-        _socket = null;
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            // The peer can reset the connection just before Shutdown runs; the session is over either way.
+            _logger.Warning($"Socket shutdown failed: {ex.Message}");
+        }
+        finally
+        {
+            socket.Dispose();
+        }
     }
 
     public void Start(CancellationToken cancellation)
@@ -322,9 +339,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         => EndSession(_socket);
 
     /// <summary>
-    /// Makes <paramref name="session"/> the current session, then starts decoding.
-    /// <see cref="ConnectionChanged"/> is raised in between, so Connected is always reported before Selected;
-    /// the session may already have been ended by the time the event returns, in that case nothing is started.
+    /// Makes <paramref name="session"/> the current session and starts decoding it.
+    /// Connected is queued before decoding starts, so it is always reported before Selected.
     /// </summary>
     private void BeginSession(Socket session)
     {
@@ -337,17 +353,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             }
 
             _socket = session;
-            State = ConnectionState.Connected;
-        }
-
-        ConnectionChanged?.Invoke(this, ConnectionState.Connected);
-
-        lock (_sessionLock)
-        {
-            if (!ReferenceEquals(session, _socket))
-            {
-                return;
-            }
+            ChangeState(ConnectionState.Connected);
 
 #if !DISABLE_TIMER
             _cancellationTokenSourceForPipeDecoder = new CancellationTokenSource();
@@ -360,6 +366,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             _timer7.Change(T7, Timeout.Infinite);
 #endif
         }
+
+        ReportStateChanges();
     }
 
     /// <summary>
@@ -376,27 +384,98 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
 
-            State = ConnectionState.Retry;
+            ChangeState(ConnectionState.Retry);
             Disconnect();
         }
 
-        ConnectionChanged?.Invoke(this, ConnectionState.Retry);
+        ReportStateChanges();
         Start(_stoppingToken);
     }
 
-    private void CommunicationStateChanging(ConnectionState newState)
+    /// <summary>
+    /// Selects <paramref name="session"/> if it is still the current session: the select can finish after the session ended,
+    /// for example when the Select.rsp could not be sent. T7 is stopped before Selected is reported.
+    /// </summary>
+    private void SelectSession(Socket? session)
     {
-        State = newState;
-        ConnectionChanged?.Invoke(this, State);
-
-        switch (State)
+        lock (_sessionLock)
         {
-            case ConnectionState.Selected:
+            if (session is null || !ReferenceEquals(session, _socket))
+            {
+                return;
+            }
+
+            ChangeState(ConnectionState.Selected);
 #if !DISABLE_TIMER
-                _timer7.Change(Timeout.Infinite, Timeout.Infinite);
-                _logger.Info("Stop T7 Timer");
+            _timer7.Change(Timeout.Infinite, Timeout.Infinite);
+            _logger.Info("Stop T7 Timer");
 #endif
-                break;
+        }
+
+        ReportStateChanges();
+    }
+
+    /// <summary>The connect/accept loop starts waiting for a session.</summary>
+    private void EnterConnecting()
+    {
+        lock (_sessionLock)
+        {
+            ChangeState(ConnectionState.Connecting);
+        }
+
+        ReportStateChanges();
+    }
+
+    /// <summary>
+    /// Changes <see cref="State"/> and queues the change for <see cref="ReportStateChanges"/>.
+    /// The caller holds <see cref="_sessionLock"/>, so the queue keeps the order in which the state changed.
+    /// </summary>
+    private void ChangeState(ConnectionState state)
+    {
+        State = state;
+        _unreportedStates.Enqueue(state);
+    }
+
+    /// <summary>
+    /// The only place that raises <see cref="ConnectionChanged"/>. Call it without holding <see cref="_sessionLock"/>:
+    /// a subscriber may wait for another thread, for example a UI thread.
+    /// The changes are reported one at a time, in the order they happened; a thread that finds another one reporting
+    /// leaves its change to that thread. A failing subscriber is logged and does not stop the session handling.
+    /// </summary>
+    private void ReportStateChanges()
+    {
+        lock (_sessionLock)
+        {
+            if (_reportingStates)
+            {
+                return;
+            }
+
+            _reportingStates = true;
+        }
+
+        while (true)
+        {
+            ConnectionState state;
+            lock (_sessionLock)
+            {
+                if (_unreportedStates.Count == 0)
+                {
+                    _reportingStates = false;
+                    return;
+                }
+
+                state = _unreportedStates.Dequeue();
+            }
+
+            try
+            {
+                ConnectionChanged?.Invoke(this, state);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"A ConnectionChanged subscriber failed on {state}", ex);
+            }
         }
     }
 
@@ -414,6 +493,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
     private async Task ProcessControlMessageAsync(MessageHeader header, CancellationToken cancellation)
     {
+        // Taken when handling starts, not when the message arrived: a message of an earlier session
+        // that is handled only now still counts as the current session's.
+        var session = _socket;
         try
         {
             if ((byte)header.MessageType % 2 == 0)
@@ -434,13 +516,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             {
                 case MessageType.SelectRequest:
                     await SendControlMessage(MessageType.SelectResponse, header.Id, cancellation).ConfigureAwait(false);
-                    CommunicationStateChanging(ConnectionState.Selected);
+                    SelectSession(session);
                     break;
                 case MessageType.SelectResponse:
                     switch (header.F)
                     {
                         case 0:
-                            CommunicationStateChanging(ConnectionState.Selected);
+                            SelectSession(session);
                             break;
                         case 1:
                             _logger.Error("Communication Already Active.");
@@ -460,7 +542,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                     await SendControlMessage(MessageType.LinkTestResponse, header.Id, cancellation).ConfigureAwait(false);
                     break;
                 case MessageType.SeparateRequest:
-                    EndSession(_socket);
+                    EndSession(session);
                     break;
             }
         }
