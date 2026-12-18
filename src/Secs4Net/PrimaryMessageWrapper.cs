@@ -10,15 +10,20 @@ public sealed class PrimaryMessageWrapper
     public int Id { get; }
     public SecsMessage? SecondaryMessage { get; private set; }
 
-    internal PrimaryMessageWrapper(SecsGem secsGem, SecsMessage primaryMessage, int id)
+    /// <summary>The session the message was received on; the reply goes to it and nowhere else.</summary>
+    internal object? Session { get; }
+
+    internal PrimaryMessageWrapper(SecsGem secsGem, SecsMessage primaryMessage, int id, object? session)
     {
         _secsGem = new WeakReference<SecsGem>(secsGem);
         PrimaryMessage = primaryMessage;
         Id = id;
+        Session = session;
     }
 
     /// <summary>
-    /// If the message has already replied, method will return false.
+    /// Replies on the session the message was received on.
+    /// If the message has already replied, or that session has ended, method will return false and nothing is sent.
     /// </summary>
     /// <param name="replyMessage">Reply S9F7 if parameter is null</param>
     /// <returns>true, if reply success.</returns>
@@ -67,7 +72,11 @@ public sealed class PrimaryMessageWrapper
             }
 
             int id = replyMessage.S == 9 ? MessageIdGenerator.NewId() : Id;
-            await secsGem.SendDataMessageAsync(replyMessage, id, cancellation).ConfigureAwait(false);
+            if (!await secsGem.SendReplyAsync(replyMessage, id, Session, cancellation).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             SecondaryMessage = replyMessage;
             return true;
         }

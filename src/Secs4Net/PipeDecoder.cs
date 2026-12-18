@@ -12,16 +12,17 @@ public sealed class PipeDecoder
     private readonly PipeReader _reader;
     public PipeWriter Input { get; }
 
-    private readonly Channel<MessageHeader> _controlMessageChannel = Channel
-        .CreateUnbounded<MessageHeader>(new UnboundedChannelOptions
+    // Each message keeps the session it was read from: it may be handled only after that session ended.
+    private readonly Channel<(MessageHeader header, object? session)> _controlMessageChannel = Channel
+        .CreateUnbounded<(MessageHeader header, object? session)>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = true,
             AllowSynchronousContinuations = true,
         });
 
-    private readonly Channel<(MessageHeader header, Item? rootItem)> _dataMessageChannel = Channel
-        .CreateUnbounded<(MessageHeader header, Item? rootItem)>(new UnboundedChannelOptions
+    private readonly Channel<(MessageHeader header, Item? rootItem, object? session)> _dataMessageChannel = Channel
+        .CreateUnbounded<(MessageHeader header, Item? rootItem, object? session)>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = true,
@@ -34,22 +35,33 @@ public sealed class PipeDecoder
         Input = input;
     }
 
-    internal IAsyncEnumerable<MessageHeader> GetControlMessages(CancellationToken cancellation)
+    internal IAsyncEnumerable<(MessageHeader header, object? session)> GetControlMessages(CancellationToken cancellation)
         => _controlMessageChannel.Reader.ReadAllAsync(cancellation);
 
-    public IAsyncEnumerable<(MessageHeader header, Item? rootItem)> GetDataMessages(CancellationToken cancellation)
+    public async IAsyncEnumerable<(MessageHeader header, Item? rootItem)> GetDataMessages([EnumeratorCancellation] CancellationToken cancellation)
+    {
+        await foreach (var (header, rootItem, _) in GetSessionDataMessages(cancellation).ConfigureAwait(false))
+        {
+            yield return (header, rootItem);
+        }
+    }
+
+    /// <summary>The data messages with the session each was read from; <see langword="null"/> when started by <see cref="StartAsync(CancellationToken)"/>.</summary>
+    internal IAsyncEnumerable<(MessageHeader header, Item? rootItem, object? session)> GetSessionDataMessages(CancellationToken cancellation)
         => _dataMessageChannel.Reader.ReadAllAsync(cancellation);
 
     public Task StartAsync(CancellationToken cancellation)
-        => StartAsync(_reader, cancellation);
+        => StartAsync(_reader, session: null, cancellation);
 
-    internal Task StartAsync(PipeReader reader, CancellationToken cancellation)
-        => DecodeLoopAsync(_controlMessageChannel.Writer, _dataMessageChannel.Writer, reader, cancellation);
+    /// <summary>Decodes <paramref name="reader"/>; every message decoded from it carries <paramref name="session"/>.</summary>
+    internal Task StartAsync(PipeReader reader, object? session, CancellationToken cancellation)
+        => DecodeLoopAsync(_controlMessageChannel.Writer, _dataMessageChannel.Writer, reader, session, cancellation);
 
     private static async Task DecodeLoopAsync(
-        ChannelWriter<MessageHeader> controlMessageWriter,
-        ChannelWriter<(MessageHeader header, Item? rootItem)> dataMessageWriter,
+        ChannelWriter<(MessageHeader header, object? session)> controlMessageWriter,
+        ChannelWriter<(MessageHeader header, Item? rootItem, object? session)> dataMessageWriter,
         PipeReader reader,
+        object? session,
         CancellationToken cancellation)
     {
         var stack = new Stack<ItemList>(capacity: 8);
@@ -89,11 +101,11 @@ public sealed class PipeDecoder
             {
                 if (header.MessageType == MessageType.DataMessage)
                 {
-                    await dataMessageWriter.WriteAsync((header, rootItem: null), cancellation).ConfigureAwait(false);
+                    await dataMessageWriter.WriteAsync((header, rootItem: null, session), cancellation).ConfigureAwait(false);
                 }
                 else
                 {
-                    await controlMessageWriter.WriteAsync(header, cancellation).ConfigureAwait(false);
+                    await controlMessageWriter.WriteAsync((header, session), cancellation).ConfigureAwait(false);
                 }
                 continue;
             }
@@ -104,7 +116,7 @@ public sealed class PipeDecoder
 
                 Debug.WriteLine($"Get data message(id:{header.Id:X8}) with total bytes: {messageLength} and decoded directly");
 
-                await dataMessageWriter.WriteAsync((header, rootItem), cancellation).ConfigureAwait(false);
+                await dataMessageWriter.WriteAsync((header, rootItem, session), cancellation).ConfigureAwait(false);
                 continue;
             }
 
@@ -172,7 +184,7 @@ public sealed class PipeDecoder
                     else
                     {
                         Debug.WriteLine($"Get data message(id:{header.Id:X8}) decoded by data chunked");
-                        await dataMessageWriter.WriteAsync((header, item), cancellation).ConfigureAwait(false);
+                        await dataMessageWriter.WriteAsync((header, item, session), cancellation).ConfigureAwait(false);
                         goto Start;
                     }
                 }
@@ -181,7 +193,7 @@ public sealed class PipeDecoder
             else
             {
                 Debug.WriteLine($"Get data message(id:{header.Id:X8}) decoded by data chunked");
-                await dataMessageWriter.WriteAsync((header, item), cancellation).ConfigureAwait(false);
+                await dataMessageWriter.WriteAsync((header, item, session), cancellation).ConfigureAwait(false);
             }
         }
     }
