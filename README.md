@@ -1,7 +1,7 @@
 # secs4net
 
 > **This is a fork of [mkjeff/secs4net](https://github.com/mkjeff/secs4net), kept for NexoraX.**
-> Branch `nexorax/integration` is release 2.4.4 (`42976b5`) plus three fixes in `HsmsConnection`, `PipeDecoder` and `SecsGem`:
+> Branch `nexorax/integration` is release 2.4.4 (`42976b5`) plus four fixes in `HsmsConnection`, `PipeDecoder` and `SecsGem`:
 > 1. When several threads report the end of the same HSMS session, the session is closed once, only one connect/accept loop is started,
 >    and each session reads from its own pipe.
 > 2. Ending a session always finishes and the equipment waits for the next host, even when the host resets the connection during
@@ -13,6 +13,11 @@
 >    Behaviour changes: `PrimaryMessageWrapper.TryReplyAsync` returns `false` and sends nothing when that session has ended, and
 >    `SecsGem.GetPrimaryMessageAsync` drops a primary message whose session has ended before the application takes it.
 >    A failed send ends the session it was sent on, not whichever session is current by then.
+> 4. A primary message goes only to the host that is selected when `SecsGem.SendAsync` is called, never to the next one.
+>    A caller has to handle two exceptions: `SecsException` when the equipment has already closed that session, as when no host is selected,
+>    and `SocketException` when the session is just ending, or turns out to be broken while the message is written.
+>    Before, a debug build ended the process, a release build threw `NullReferenceException`, and a message that was still waiting could go
+>    to the next host before that host had selected. After `DisposeAsync`, `HsmsConnection.State` is no longer `Selected`.
 >
 > It is not published to NuGet. Once an upstream release contains an equivalent fix, NexoraX goes back to the official `Secs4Net` package and this fork is retired.
 > License: MIT, unchanged, see [LICENSE](LICENSE).

@@ -18,6 +18,8 @@ namespace Secs4Net.UnitTests;
 /// whatever happens meanwhile: the host resets the connection, a <see cref="HsmsConnection.ConnectionChanged"/> subscriber
 /// throws or is slow, or a message or timer of the ended session is still being handled.
 /// A message is handled for the session it came from, however late: it must never act on the next session.
+/// A primary message of the equipment is meant for the host that is selected when it is sent: that host gets it, or nobody does and the caller is told.
+/// The caller gets a <see cref="SecsException"/> when the session was closed by then, and the <see cref="SocketException"/> when writing it failed.
 /// </summary>
 /// <remarks>The host sends raw HSMS bytes, so each test decides how and when the connection ends.</remarks>
 public sealed class HsmsConnectionSessionEndTests
@@ -350,6 +352,287 @@ public sealed class HsmsConnectionSessionEndTests
             ConnectionState.Connected);
     }
 
+    [Fact]
+    public async Task ActiveSideLosesItsSessionBeforeTheSelectRequest_RequestIsDropped()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var logger = new TestLogger();
+        await using var connection = new HsmsConnection(
+            Options.Create(new SecsGemOptions { IsActive = true, IpAddress = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port }),
+            logger);
+        // Not disposed: when this test fails, the subscriber may still be waiting on it.
+        var connectedMayReturn = new ManualResetEventSlim();
+        connection.ConnectionChanged += (_, state) =>
+        {
+            if (state is ConnectionState.Connected)
+            {
+                connectedMayReturn.Wait(WaitLimit);
+            }
+        };
+        using var stop = new CancellationTokenSource();
+        connection.Start(stop.Token);
+
+        // The subscriber holds the active side after it connected and before it sends the Select.req. Meanwhile the session ends,
+        // and no other one begins: nobody is listening any more.
+        Eventually(() => connection.State is ConnectionState.Connected).Should().BeTrue("the active side has to connect first");
+        using (listener.AcceptSocket())
+        {
+            listener.Stop();
+        }
+
+        Eventually(() => connection.State is ConnectionState.Connecting).Should().BeTrue("the session has to end before the Select.req is sent");
+        connectedMayReturn.Set();
+
+        Eventually(() => logger.Logged(line => line.StartsWith("Control message not sent") || line.StartsWith("Unknown exception occurred when send control messages")))
+            .Should().BeTrue("the Select.req is either dropped or fails");
+        logger.Logged(line => line == "Control message not sent, its session has ended: SelectRequest")
+            .Should().BeTrue("there is no session to send it on, and that is not a failure");
+        stop.Cancel();
+    }
+
+    // The tests below send primary messages of the equipment. Holding the send lock stands for a message before them
+    // that is still being sent, for example because the host is not reading.
+
+    [Fact]
+    public async Task ConnectionIsDisposed_CallerIsToldThatThePrimaryIsNotSent()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectSelectedHost();
+        await equipment.Connection.DisposeAsync();
+
+        await CallerIsToldThatItIsNotSent(gem.SendAsync(new SecsMessage(5, 1)));
+        equipment.Connection.State.Should().NotBe(ConnectionState.Selected, "there is no session any more");
+    }
+
+    [Fact]
+    public async Task HostLeavesWhilePrimaryWaitsToBeSent_CallerIsToldThatItIsNotSent()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        var host = equipment.ConnectSelectedHost();
+
+        Task<SecsMessage> send;
+        using (equipment.HoldSendLock())
+        {
+            send = gem.SendAsync(new SecsMessage(5, 1));
+            send.IsCompleted.Should().BeFalse("the message has to be waiting when the host leaves");
+            host.Dispose();
+            Eventually(() => equipment.Reports.Contains(ConnectionState.Retry))
+                .Should().BeTrue("the equipment has to see the host leave while the message waits");
+        }
+
+        await CallerIsToldThatItIsNotSent(send);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NextHostConnectsWhilePrimariesWaitToBeSent_NextHostGetsNone(bool replyExpected)
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        var first = equipment.ConnectSelectedHost();
+
+        Task<SecsMessage>[] sends;
+        Host next;
+        using (equipment.HoldSendLock())
+        {
+            sends = Enumerable.Range(0, 100).Select(_ => gem.SendAsync(new SecsMessage(6, 11, replyExpected))).ToArray();
+            sends.Should().OnlyContain(send => !send.IsCompleted, "the messages have to be waiting when the first host leaves");
+            first.Dispose();
+            next = equipment.ConnectHost();
+            Eventually(() => equipment.Reports.Count(s => s is ConnectionState.Connected) == 2)
+                .Should().BeTrue("the equipment has to accept the next host while the messages wait");
+        }
+
+        using (next)
+        {
+            // The next host has not even asked to select, and the messages were not meant for it.
+            NextHostGetsOnlyItsOwnLinkTestResponse(next);
+            foreach (var send in sends)
+            {
+                await CallerIsToldThatItIsNotSent(send);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SessionIsClosedJustBeforeThePrimaryIsWritten_CallerIsToldThatItIsNotSent()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectSelectedHost();
+
+        Task<SecsMessage> send;
+        // The session cannot finish ending while the test holds this lock, so the message is written to a socket that is
+        // already closed but still the current one: as if the session ended right after SendAsync had checked it.
+        lock (equipment.SessionLock)
+        {
+            equipment.CurrentSocket.Dispose();
+            send = gem.SendAsync(new SecsMessage(5, 1));
+        }
+
+        await CallerIsToldThatItIsNotSent(send);
+    }
+
+    [Fact]
+    public async Task SessionIsShutDownJustBeforeThePrimaryIsWritten_CallerGetsTheSocketException()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectSelectedHost();
+
+        Task<SecsMessage> send;
+        // Ending a session shuts the socket down first and disposes it after that. As above, but between those two steps.
+        lock (equipment.SessionLock)
+        {
+            equipment.CurrentSocket.Shutdown(SocketShutdown.Both);
+            send = gem.SendAsync(new SecsMessage(5, 1));
+        }
+
+        await CallerGetsTheSocketException(send);
+        using var next = equipment.ConnectSelectedHost();
+        NextHostGetsOnlyItsOwnLinkTestResponse(next);
+    }
+
+    [Fact]
+    public async Task HostHasResetTheConnection_CallerGetsTheSocketException()
+    {
+        // The equipment writes this line when it has received the reset, and ends the session only after that: the message is sent in between.
+        var logger = new TestLogger(pauseAt: "Unhandled exception occurred on PipeDecoder producer");
+        await using var equipment = new Equipment(logger: logger);
+        equipment.Start();
+        var gem = equipment.StartGem();
+        equipment.ConnectSelectedHost().Reset();
+        logger.WaitUntilPaused().Should().BeTrue("the reset has to arrive before the message is sent");
+
+        await CallerGetsTheSocketException(gem.SendAsync(new SecsMessage(5, 1)));
+
+        // The failed message ended the session: the equipment serves the next host although the thread that received the reset is still held.
+        using var next = equipment.ConnectSelectedHost();
+        logger.HoldExpired.Should().BeFalse("the next host has to be served without that thread");
+        logger.Resume();
+        NextHostGetsOnlyItsOwnLinkTestResponse(next);
+    }
+
+    [Fact]
+    public async Task LoggerIsBusyWhileTheSessionIsSelected_PrimaryIsSentMeanwhile()
+    {
+        // This line is logged under the session lock. A logger may wait for a UI thread, and a UI thread may be the one that sends:
+        // sending must not wait for the logger, or they wait for each other.
+        var logger = new TestLogger(pauseAt: "Stop T7 Timer");
+        await using var equipment = new Equipment(logger: logger);
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectHost();
+        host.Select().Should().BeTrue();
+        logger.WaitUntilPaused().Should().BeTrue("the logger has to be busy when the message is sent");
+
+        var send = Task.Run(() => gem.SendAsync(new SecsMessage(6, 11, replyExpected: false)));
+
+        host.ReceivePrimary(stream: 6, function: 11);
+        logger.HoldExpired.Should().BeFalse("the message has to go out while the logger is still busy");
+        logger.Resume();
+        await InTime(send);
+    }
+
+    // The tests below are the ordinary cases: one host that stays, one that does not reply, one that comes back.
+
+    [Fact]
+    public async Task HostStaysSelected_PrimaryIsSentAndItsReplyIsReturned()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectSelectedHost();
+
+        var send = gem.SendAsync(new SecsMessage(1, 1));
+
+        host.SendData(stream: 1, function: 2, replyExpected: false, id: host.ReceivePrimary(stream: 1, function: 1));
+        (await InTime(send)).F.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task HostStaysSelectedWhilePrimariesWaitToBeSent_HostGetsThemAll()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        using var host = equipment.ConnectSelectedHost();
+
+        Task<SecsMessage>[] sends;
+        using (equipment.HoldSendLock())
+        {
+            sends = Enumerable.Range(0, 100).Select(_ => gem.SendAsync(new SecsMessage(6, 11, replyExpected: false))).ToArray();
+        }
+
+        foreach (var send in sends)
+        {
+            host.ReceivePrimary(stream: 6, function: 11);
+            await InTime(send);
+        }
+    }
+
+    [Fact]
+    public async Task HostDoesNotReply_CallerGetsT3TimeoutAndTheSessionStays()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem(t3: 300);
+        using var host = equipment.ConnectSelectedHost();
+
+        Func<Task> send = () => gem.SendAsync(new SecsMessage(1, 1));
+
+        await send.Should().ThrowWithinAsync<SecsException>(WaitLimit).WithMessage(Resources.T3Timeout);
+        host.ReceivePrimary(stream: 1, function: 1);
+        host.Send(MessageType.LinkTestRequest);
+        host.Receive().Should().Be(MessageType.LinkTestResponse, "a missing reply does not end the session");
+    }
+
+    [Fact]
+    public async Task HostComesBack_PrimaryIsSentOnTheNewSession()
+    {
+        await using var equipment = new Equipment();
+        equipment.Start();
+        var gem = equipment.StartGem();
+        equipment.ConnectSelectedHost().Dispose();
+        Eventually(() => equipment.Reports.Contains(ConnectionState.Retry)).Should().BeTrue("the equipment has to see the host leave");
+        await CallerIsToldThatItIsNotSent(gem.SendAsync(new SecsMessage(1, 1)));
+
+        using var host = equipment.ConnectSelectedHost();
+        var send = gem.SendAsync(new SecsMessage(1, 1));
+
+        host.SendData(stream: 1, function: 2, replyExpected: false, id: host.ReceivePrimary(stream: 1, function: 1));
+        (await InTime(send)).F.Should().Be(2);
+    }
+
+    /// <summary>The caller gets a <see cref="SecsException"/>, and without waiting for T3 (45 seconds).</summary>
+    private static async Task CallerIsToldThatItIsNotSent(Task<SecsMessage> send)
+    {
+        Func<Task> result = () => send;
+        await result.Should().ThrowWithinAsync<SecsException>(WaitLimit, "the caller has to know that nobody got the message");
+    }
+
+    /// <summary>The caller gets the <see cref="SocketException"/> itself: the session was still the current one when the message was written.</summary>
+    private static async Task CallerGetsTheSocketException(Task<SecsMessage> send)
+    {
+        Func<Task> result = () => send;
+        await result.Should().ThrowWithinAsync<SocketException>(WaitLimit, "writing the message failed, and the caller has to know why");
+    }
+
+    private static async Task<SecsMessage> InTime(Task<SecsMessage> send)
+    {
+        (await Task.WhenAny(send, Task.Delay(WaitLimit))).Should().BeSameAs(send, "the message was sent, and answered when it asks for a reply");
+        return await send;
+    }
+
     private static bool Eventually(Func<bool> condition)
     {
         var clock = Stopwatch.StartNew();
@@ -428,8 +711,13 @@ public sealed class HsmsConnectionSessionEndTests
         public void Start() => Connection.Start(CancellationToken.None);
 
         /// <summary>Starts handling data messages, the way an application does; device ID 0.</summary>
-        public SecsGem StartGem()
-            => _gem = new SecsGem(Options.Create(new SecsGemOptions { DeviceId = 0 }), Connection, _logger);
+        public SecsGem StartGem(int t3 = 45_000)
+            => _gem = new SecsGem(Options.Create(new SecsGemOptions { DeviceId = 0, T3 = t3 }), Connection, _logger);
+
+        /// <summary>The lock under which <see cref="HsmsConnection"/> begins, selects and ends its sessions.</summary>
+        public object SessionLock => FieldOf<object>("_sessionLock");
+
+        public Socket CurrentSocket => FieldOf<Socket>("_socket");
 
         /// <summary>
         /// Holds the lock the equipment sends under, so a control message being answered waits there
@@ -437,11 +725,16 @@ public sealed class HsmsConnectionSessionEndTests
         /// </summary>
         public IDisposable HoldSendLock()
         {
-            var field = typeof(HsmsConnection).GetField("_sendLock", BindingFlags.NonPublic | BindingFlags.Instance);
-            field.Should().NotBeNull("the test holds the send lock of HsmsConnection; if it was renamed, rename it here too");
-            var sendLock = (SemaphoreSlim)field!.GetValue(Connection)!;
+            var sendLock = FieldOf<SemaphoreSlim>("_sendLock");
             sendLock.Wait(WaitLimit).Should().BeTrue("nothing else should be sending when the test starts");
             return new SendLockHold(sendLock);
+        }
+
+        private T FieldOf<T>(string name)
+        {
+            var field = typeof(HsmsConnection).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            field.Should().NotBeNull($"the tests use {name} of HsmsConnection; if it was renamed, rename it here too");
+            return (T)field!.GetValue(Connection)!;
         }
 
         public Host ConnectHost() => new(_port);
@@ -494,6 +787,15 @@ public sealed class HsmsConnectionSessionEndTests
                 (byte)(deviceId >> 8), (byte)deviceId, (byte)(stream | (replyExpected ? 0x80 : 0)), function, 0, 0,
                 (byte)(id >> 24), (byte)(id >> 16), (byte)(id >> 8), (byte)id,
             });
+
+        /// <summary>Receives the next message, which has to be this primary message, and returns its system bytes.</summary>
+        public int ReceivePrimary(byte stream, byte function)
+        {
+            var message = ReceiveMessage();
+            message.Should().NotBeNull($"the equipment sent S{stream}F{function} to this host");
+            message!.Value.Should().Be(new HostMessage(MessageType.DataMessage, stream, function, message.Value.Id));
+            return message.Value.Id;
+        }
 
         /// <summary>The type of the next message, or <see langword="null"/> when the connection was closed or nothing arrived in time.</summary>
         public MessageType? Receive() => ReceiveMessage()?.Type;
@@ -563,6 +865,13 @@ public sealed class HsmsConnectionSessionEndTests
             return false;
         }
 
+        /// <summary>Closes the connection with a reset (RST).</summary>
+        public void Reset()
+        {
+            _socket.LingerState = new LingerOption(enable: true, seconds: 0);
+            _socket.Dispose();
+        }
+
         public void Dispose() => _socket.Dispose();
     }
 
@@ -575,6 +884,9 @@ public sealed class HsmsConnectionSessionEndTests
         private readonly ManualResetEventSlim _paused = new();
         private readonly ManualResetEventSlim _resumed = new();
         private readonly ConcurrentQueue<string> _lines = new();
+
+        /// <summary>Whether the held thread went on by itself, because the test did not resume it in time.</summary>
+        public bool HoldExpired { get; private set; }
 
         public bool WaitUntilPaused() => _paused.Wait(WaitLimit);
 
@@ -604,7 +916,7 @@ public sealed class HsmsConnectionSessionEndTests
             if (msg == pauseAt && !_paused.IsSet)
             {
                 _paused.Set();
-                _resumed.Wait(WaitLimit);
+                HoldExpired = !_resumed.Wait(WaitLimit);
             }
         }
     }

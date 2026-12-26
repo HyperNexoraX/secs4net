@@ -71,6 +71,11 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
     internal async Task<SecsMessage> SendDataMessageAsync(SecsMessage message, int id, CancellationToken cancellation)
     {
+        if (!_hsmsConnector.TryGetSelectedSession(out var session))
+        {
+            throw new SecsException("Device is not selected");
+        }
+
         var token = ValueTaskCompletionSource<SecsMessage>.Create();
         if (message.ReplyExpected)
         {
@@ -79,8 +84,12 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
         try
         {
-            // A primary message of the equipment goes to the current session, so it is always sent.
-            await SendMessageAsync(message, id, session: null, cancellation).ConfigureAwait(false);
+            // A primary message is meant for the host that is selected now. When that host leaves while the message waits for its turn,
+            // the next host does not get it, and the caller is told, just as when no host is selected.
+            if (!await SendMessageAsync(message, id, session, cancellation).ConfigureAwait(false))
+            {
+                throw new SecsException(message, "The session has ended before the message was sent");
+            }
 
             if (!message.ReplyExpected)
             {
