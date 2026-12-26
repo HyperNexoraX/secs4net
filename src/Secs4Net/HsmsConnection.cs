@@ -44,7 +44,13 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     }
     private bool _linkTestEnable;
 
-    public ConnectionState State { get; private set; }
+    public ConnectionState State
+    {
+        get => _state;
+        private set => _state = value;
+    }
+
+    private volatile ConnectionState _state;
     public bool IsActive { get; }
     public IPAddress IpAddress { get; }
     public int Port { get; }
@@ -54,7 +60,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         ? IpAddress.ToString()
         : ((IPEndPoint?)_socket?.RemoteEndPoint)?.Address?.ToString() ?? "NA";
 
-    private Socket? _socket;
+    // The current session. Changed, like State, only under _sessionLock; both are volatile because TryGetSelectedSession reads them without it.
+    private volatile Socket? _socket;
     private readonly object _sessionLock = new();
     // State changes not reported yet, in the order they happened. Guarded by _sessionLock.
     private readonly Queue<ConnectionState> _unreportedStates = new();
@@ -665,6 +672,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
         lock (_sessionLock)
         {
+            // Nothing is selected any more. Not reported: the subscribers were removed above.
+            State = ConnectionState.Retry;
             Disconnect();
         }
 
@@ -677,12 +686,21 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     Task<bool> ISecsConnection.SendAsync(ReadOnlyMemory<byte> buffer, object? session, CancellationToken cancellation)
         => SendAsync(buffer, (Socket?)session, cancellation);
 
+    bool ISecsConnection.TryGetSelectedSession(out object? session)
+    {
+        // Not under _sessionLock: it is held while logging, and a logger may wait for the very thread that is sending, for example a UI thread.
+        // An ended session never becomes the current one again, so when _socket is the same before and after, the State between belongs to it.
+        var current = _socket;
+        session = State is ConnectionState.Selected && ReferenceEquals(current, _socket) ? current : null;
+        return session is not null;
+    }
+
     bool ISecsConnection.IsCurrentSession(object? session)
         => session is null || ReferenceEquals(session, _socket);
 
     /// <summary>
     /// Sends <paramref name="buffer"/> on <paramref name="session"/>, or on the current session when it is <see langword="null"/>.
-    /// A response goes only to the session of the message it answers: when that session has ended, nothing is sent and the result is <see langword="false"/>.
+    /// It goes to that session only: when the session has ended, or there is none, the result is <see langword="false"/> and the next session gets nothing.
     /// When sending fails, the session it was sent on ends, whichever session is current by then.
     /// </summary>
     private async Task<bool> SendAsync(ReadOnlyMemory<byte> buffer, Socket? session, CancellationToken cancellation)
@@ -694,19 +712,23 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             try
             {
                 target = session ?? _socket;
-                if (!ReferenceEquals(target, _socket))
+                if (target is null || !ReferenceEquals(target, _socket))
                 {
                     return false;
                 }
 
-                Debug.Assert(target != null);
-                await SendAllAsync(target!, buffer, cancellation).ConfigureAwait(false);
+                await SendAllAsync(target, buffer, cancellation).ConfigureAwait(false);
                 return true;
             }
             finally
             {
                 _sendLock.Release();
             }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Only Disconnect disposes the socket of a session: the session ended after the check above.
+            return false;
         }
         catch (SocketException)
         {

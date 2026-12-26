@@ -38,6 +38,12 @@ public sealed class PipeConnection : ISecsConnection
         }
     }
 
+    bool ISecsConnection.TryGetSelectedSession(out object? session)
+    {
+        session = null;
+        return true;
+    }
+
     bool ISecsConnection.IsCurrentSession(object? session) => true;
 
     IAsyncEnumerable<(MessageHeader header, Item? rootItem, object? session)> ISecsConnection.GetDataMessages(CancellationToken cancellation)

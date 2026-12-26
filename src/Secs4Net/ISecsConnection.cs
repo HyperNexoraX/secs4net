@@ -41,11 +41,18 @@ public interface ISecsConnection
     void Reconnect();
 
     /// <summary>
-    /// Sends <paramref name="buffer"/> on <paramref name="session"/>, the session of the message it answers,
-    /// or on the current session when <paramref name="session"/> is <see langword="null"/>.
+    /// Sends <paramref name="buffer"/> on <paramref name="session"/>: the session of the message it answers, or, for a primary message,
+    /// the one <see cref="TryGetSelectedSession"/> returned. <see langword="null"/> stands for the current session.
     /// </summary>
-    /// <returns><see langword="false"/>, and nothing is sent, when <paramref name="session"/> is no longer the current session.</returns>
+    /// <returns><see langword="false"/> when the session has ended before the message was sent; the next session does not get it.</returns>
     internal Task<bool> SendAsync(ReadOnlyMemory<byte> buffer, object? session, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The session a primary message is sent on: the current session, when it is selected. The state and the session are read as one,
+    /// so the message cannot end up on a later session that is not selected yet.
+    /// </summary>
+    /// <returns><see langword="false"/> when no session is selected.</returns>
+    internal bool TryGetSelectedSession(out object? session);
 
     /// <summary>Whether <paramref name="session"/>, taken from a received message, is still the current session; <see langword="null"/> counts as current.</summary>
     internal bool IsCurrentSession(object? session);
